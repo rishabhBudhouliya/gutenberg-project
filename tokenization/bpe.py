@@ -1,6 +1,6 @@
 from collections import defaultdict, Counter
-from select import kevent
-from unicodedata import lookup
+import regex as re
+
 # BPE has two phases: 1) Training 2) Encoding/Decoding
 # Training loop:
 '''
@@ -71,11 +71,17 @@ class BPE:
         self.decoded_ids = []
         self.iterations = iterations
 
-    def train(self, input: str):
-        ids = bytearray(input, 'UTF-8')
-        self.list_ids = list(ids)
+    # train need to train on a dict now
+    def train(self, input_table: dict):
+
         for _ in range(self.iterations):
-            self.tokenize(self.list_ids, self.lookup_table, self.encode_table)
+            return_table = self.tokenize(input_table, self.lookup_table, self.encode_table)
+            if not return_table:
+                print("training stopped")
+                break
+            input_table = return_table.copy()
+
+        return input_table
 
     def encode(self, input: str) -> list:
         '''
@@ -115,44 +121,83 @@ class BPE:
 
         return ids
 
+    # re-write tokenize
+    def tokenize(self, token_table: dict, lookup_table, encode_table):
+        ordered_token_table  = dict(sorted(token_table.items(), key = lambda item: item[1]))
+        ir_table = defaultdict(int)
+        # (116, 104, 101): 1
+        for k in ordered_token_table.keys():
+            for i in range(len(k)-1):
+                # weighted frequency calculation for each byte pair
+                ir_table[(k[i], k[i+1])]+=ordered_token_table[k]
 
+        # ir_table possess the byte wise most common token
+        ordered_ir_table = dict(sorted(ir_table.items(), key = lambda item: item[1]))
+        if len(ordered_ir_table) == 0:
+            return {}
+        merge_candidate = list(ordered_ir_table.keys())[0]
 
-
-    def tokenize(self, list_ids, lookup_table, encode_table):
-        # count pairs in the list
-        freq = defaultdict(int)
-        # indexing on tuples?
-        for i in range(len(list_ids)-1):
-            freq[(list_ids[i], list_ids[i+1])]+=1
-
-        freq_c = Counter(freq)
-        merge_candidate = (freq_c.most_common(1))
-        if not merge_candidate or merge_candidate[0][1] < 2:
-            return None, None
-
-        # check if 256 is empty or not
         lookahead = 256
         while lookahead in lookup_table:
             lookahead+=1
 
-        # assignment to lookup done
-        lookup_table[lookahead] = list(merge_candidate[0][0])
-        encode_table[merge_candidate[0][0]] = lookahead
-        # this id is consumed,
+        lookup_table[lookahead] = merge_candidate
         merge_id = lookahead
 
-        # let me do something dirty here for the time being, I will create a new list id everytime a merge happen
-        seek = 0
-        merged_list_ids = []
-        while seek < len(list_ids):
-            if seek < len(list_ids) - 1 and (list_ids[seek], list_ids[seek+1]) == merge_candidate[0][0]:
-                merged_list_ids.append(merge_id)
-                seek+=2
-            else:
-                merged_list_ids.append(list_ids[seek])
-                seek+=1
+        n_token_table = defaultdict(int)
+        for key in token_table.keys():
+            itr_key = list(key)
+            copy_key = []
+            seek = 0
+            while seek < len(itr_key):
+                if seek < len(itr_key) - 1 and (itr_key[seek], itr_key[seek+1]) == merge_candidate:
+                    copy_key.append(merge_id)
+                    seek+=2
+                else:
+                    copy_key.append(itr_key[seek])
+                    seek+=1
+            n_token_table[tuple(copy_key)] = token_table[key]
 
-        list_ids[:] = merged_list_ids
+        print(n_token_table)
+        return n_token_table
+
+
+
+    # def tokenize(self, list_ids, lookup_table, encode_table):
+    #     # count pairs in the list
+    #     freq = defaultdict(int)
+    #     # indexing on tuples?
+    #     for i in range(len(list_ids)-1):
+    #         freq[(list_ids[i], list_ids[i+1])]+=1
+
+    #     freq_c = Counter(freq)
+    #     merge_candidate = (freq_c.most_common(1))
+    #     if not merge_candidate or merge_candidate[0][1] < 2:
+    #         return None, None
+
+    #     # check if 256 is empty or not
+    #     lookahead = 256
+    #     while lookahead in lookup_table:
+    #         lookahead+=1
+
+    #     # assignment to lookup done
+    #     lookup_table[lookahead] = list(merge_candidate[0][0])
+    #     encode_table[merge_candidate[0][0]] = lookahead
+    #     # this id is consumed,
+    #     merge_id = lookahead
+
+    #     # let me do something dirty here for the time being, I will create a new list id everytime a merge happen
+    #     seek = 0
+    #     merged_list_ids = []
+    #     while seek < len(list_ids):
+    #         if seek < len(list_ids) - 1 and (list_ids[seek], list_ids[seek+1]) == merge_candidate[0][0]:
+    #             merged_list_ids.append(merge_id)
+    #             seek+=2
+    #         else:
+    #             merged_list_ids.append(list_ids[seek])
+    #             seek+=1
+
+    #     list_ids[:] = merged_list_ids
 
     def decode(self, encoded_ids: list):
         while True:
@@ -183,22 +228,43 @@ class BPE:
         output_ids[:] = new_ids
         return output_ids
 
+    '''
+    low low low low low
+    lower lower widest widest widest
+    newest newest newest newest newest newest
+
+    the cat in the hat
+    '''
+    # i assume we will have a list of string to pretokenize
+    def pretokenization(self, input: list) -> dict:
+        PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+        corpus_table = defaultdict(int)
+        for line in input:
+            # line is a string
+            tokens = re.finditer(PAT, line)
+            for token in tokens:
+                corpus_table[tuple(bytearray(token.group(), 'UTF-8'))]+=1
+
+        return corpus_table
+
+
+
+
 def main():
+    bpe = BPE(100)
+    table = bpe.pretokenization(["the chat in the hat", "cat in the hat", "my luck's hat"])
     input = "the cat in the hat"
     original_ids = list(bytearray(input, 'UTF-8'))
+    print(f"original ids: {original_ids}")
     bpe = BPE(100)
-    bpe.train(input)
+    trained_table = bpe.train(table)
 
-    ids = bpe.encode("the cat in the hat")
-    if bpe.list_ids == ids:
-        print("encoding logic is fine!")
+    # ids = bpe.encode("the cat in the hat")
+    # assert bpe.list_ids == ids
+    # print(f"encoded ids: {bpe.list_ids}")
 
-    bpe.decode(bpe.list_ids)
-    if original_ids == bpe.decoded_ids:
-        print("Tokenization works!")
-    else:
-        print("A BIG NOPE")
-
+    # bpe.decode(bpe.list_ids)
+    # assert original_ids == bpe.decoded_ids
 
     # ok think about how to verify the output, if we replace each id from the lookup table we should be able to get back to what we originally had
 
