@@ -1,3 +1,4 @@
+import time
 from collections import defaultdict
 
 import ebooklib
@@ -29,11 +30,24 @@ class BPE:
         self.lookahead = 256
         self.vocab = {idx: bytes([idx]) for idx in range(256)}
         self.encode_table = {bytes([idx]): idx for idx in range(256)}
+        self.byte_pair_index = defaultdict(list)
+        self.pairwise_frequency_table = {}
+
+    def o_train(self, input_table: dict):
+        for i in range(self.iterations):
+            return_table = self.opt_train_single_step(
+                input_table, self.vocab, self.encode_table
+            )
+            if not return_table:
+                print("training stopped")
+                break
+            input_table = return_table.copy()
+        return input_table
 
     # train need to train on a dict now
     def train(self, input_table: dict):
-        for _ in range(self.iterations):
-            return_table = self.train_single_step(
+        for i in range(self.iterations):
+            return_table, numerator, denominator = self.train_single_step(
                 input_table, self.vocab, self.encode_table
             )
             if not return_table:
@@ -84,6 +98,128 @@ class BPE:
 
         return ids
 
+    # need to be run alongside pretokenization
+    def seed_pair_index(self, input_tokens: dict):
+        # shape: (t, o) -> {(to, together, towards)}
+        # what about (a, a) -> {(rishaab)}
+        for word in input_tokens:
+            pairs = list(word)
+            for idx in range(len(pairs) - 1):
+                if word not in self.byte_pair_index[(pairs[idx], pairs[idx + 1])]:
+                    self.byte_pair_index[(pairs[idx], pairs[idx + 1])].append(word)
+
+    # need to be run alongside pretokenization
+    def seed_frequency_table(self, input_tokens: dict, pair_index: dict):
+        for p in pair_index.keys():
+            frequency = 0
+            for word in pair_index[p]:
+                frequency += count_pairs_in_word(p, word) * input_tokens[word]
+            self.pairwise_frequency_table[p] = frequency
+
+    # optimize single step training step:
+    # frequency[(l,o)] = Σ over words w containing (l,o) of  (times (l,o) occurs in w) × token_table[w]
+
+    def opt_train_single_step(
+        self, input_tokens: dict, vocab: dict, encode_table: dict
+    ):
+        # my job is to look at the highest frequency byte pair
+        # to find that, I need to first know, hey, what words contain this pair?
+        # second, how many times, that pair occurs in that word
+        # third, how many times does that word occur in the input token table?
+
+        # pick the most frequent pair and keep a lexicographic higher contention rule
+        # select merge candidate
+        merge_candidate = max(
+            self.pairwise_frequency_table,
+            key=lambda p: (self.pairwise_frequency_table[p], vocab[p[0]], vocab[p[1]]),
+        )
+
+        if not merge_candidate:
+            print("No merge candidate found!, stopping the training")
+
+        # merge process
+        # update vocab state
+        merge_id = self.lookahead
+        vocab[merge_id] = vocab[merge_candidate[0]] + vocab[merge_candidate[1]]
+        encode_table[merge_candidate] = merge_id
+        self.lookahead += 1
+
+        # update pair index
+        # we need to delete the occurence of a pair that should not exist
+        old_values = self.byte_pair_index[merge_candidate][:]
+        # modify all pairs that will be affected by the merge: for example lo: 256 means low doesn't exist. 256w exists.
+        """
+        - for every pair in the old word: remove the old word from that bucket
+        - for every pair in the new word: add the new word to that bucket
+        """
+        new_values = []
+        for value in old_values:
+            new_value = ()
+            idx = 0
+            while idx < len(value):
+                if (
+                    idx < len(value) - 1
+                    and (value[idx], value[idx + 1]) == merge_candidate
+                ):
+                    new_value += (merge_id,)
+                    idx += 2
+                else:
+                    new_value += (value[idx],)
+                    idx += 1
+            new_values.append(new_value)
+
+        surviving_pairs = set()
+        for word in old_values:
+            # this is the word: value
+            for idx in range(len(word) - 1):
+                byte_pair = (word[idx], word[idx + 1])
+                list_words = self.byte_pair_index[byte_pair]
+                if word in list_words:
+                    # print(f"word that can be remove: {word}")
+                    list_words.remove(word)
+                self.byte_pair_index[byte_pair] = list_words
+                surviving_pairs.add(byte_pair)
+
+        for new_word in new_values:
+            for idx in range(len(new_word) - 1):
+                byte_pair = (new_word[idx], new_word[idx + 1])
+                if new_word not in self.byte_pair_index[byte_pair]:
+                    self.byte_pair_index[byte_pair].append(new_word)
+                surviving_pairs.add(byte_pair)
+
+        # updated input token dictionary
+        for new_word in new_values:
+            # (119, 105, 100, 101, 256)
+            expanded_word = ()
+            for w in new_word:
+                if w == merge_id:
+                    expanded_word += merge_candidate
+                else:
+                    expanded_word += (w,)
+            value = input_tokens[expanded_word]
+            del input_tokens[expanded_word]
+            input_tokens[new_word] = value
+
+        # update the frequency table now
+        """
+        Piece 2 — collect the affected pairs. You need one set(). Look at your removal loop (lines 171–181): it already visits every pair of every old word. Look at your addition loop (183–186): it already visits every pair of every new word. Those two loops are already enumerating exactly the pairs you need — as they visit each byte_pair, also toss it into the set. No new iteration logic, no new indices. Two add calls into loops that already exist.
+
+        Piece 3 — resurrect your recompute loop with the set as its driver. Take the loop you deleted. Where it said "for each old word, for each position, get the byte pair" — replace all of that with "for each byte pair in my affected set." The body — bucket lookup, the sum, the assignment — stays what you already wrote. Put it after the input_tokens update, where your version already had it, because the buckets and counts it reads must be post-merge. That ordering was also already correct in your version.
+        """
+        # optimize single step training step:
+        # frequency[(l,o)] = Σ over words w containing (l,o) of  (times (l,o) occurs in w) × token_table[w]
+        # deletion of frequencies
+        for affected_byte_pair in surviving_pairs:
+            # find words touched by this pair:
+            frequency = 0
+            for word in self.byte_pair_index[affected_byte_pair]:
+                frequency += (
+                    count_pairs_in_word(affected_byte_pair, word) * input_tokens[word]
+                )
+            self.pairwise_frequency_table[affected_byte_pair] = frequency
+
+        return input_tokens
+
     # merge loop
     def train_single_step(self, token_table: dict, lookup_table, encode_table):
         byte_pair_frequency_table = defaultdict(int)
@@ -96,10 +232,7 @@ class BPE:
         if not byte_pair_frequency_table:
             print("we're done with training!")
             return
-        # ir_table possess the byte wise most common token
-        # ordered_ir_table = dict(
-        #     sorted(ir_table.items(), key=lambda item: item[1], reverse=True)
-        # )
+
         # no need to sort the entire dictionary, just take the max
         merge_candidate = max(
             byte_pair_frequency_table.keys(),
@@ -124,6 +257,8 @@ class BPE:
 
         # Optimization smell: building the scratchpad again (for each loop) instead of considering the pairs that need to be swapped?
         scratchpad_table = defaultdict(int)
+        numerator = 0
+        denominator = len(list(token_table.keys()))
         for key in token_table.keys():
             itr_key = list(key)
             copy_key = []
@@ -133,13 +268,15 @@ class BPE:
                     seek < len(itr_key) - 1
                     and (itr_key[seek], itr_key[seek + 1]) == merge_candidate
                 ):
+                    numerator += 1
                     copy_key.append(merge_id)
                     seek += 2
                 else:
                     copy_key.append(itr_key[seek])
                     seek += 1
             scratchpad_table[tuple(copy_key)] = token_table[key]
-        return scratchpad_table
+
+        return scratchpad_table, numerator, denominator
 
     def decode(self, encoded_ids: list) -> str:
         decoded_ids = []
@@ -173,20 +310,15 @@ class BPE:
         output_ids[:] = result
         return output_ids
 
-    """
-    low low low low low
-    lower lower widest widest widest
-    newest newest newest newest newest newest
-
-    the cat in the hat
-    """
-
     # i assume we will have a list of string to pretokenize
     def pretokenization(self, input: list) -> dict:
         boundaries = self.find_word_boundaries(input)
-        corpus_table = defaultdict(int)
+        corpus_table = {}
         for word in boundaries:
-            corpus_table[word] += 1
+            if word in corpus_table:
+                corpus_table[word] += 1
+            else:
+                corpus_table[word] = 1
 
         return corpus_table
 
@@ -221,13 +353,40 @@ def read(input_path: str) -> list[str]:
     return result
 
 
+def count_pairs_in_word(byte_pair, word) -> int:
+    count = 0
+    for idx in range(len(word) - 1):
+        if (word[idx], word[idx + 1]) == byte_pair:
+            count += 1
+    return count
+
+
 def main():
     result = read("brothers-karamazov.epub")
+    # sample = [
+    #     "low low low low low",
+    #     "lower lower",
+    #     "widest widest widest",
+    #     "newest newest newest newest newest newest",
+    # ]
     # read a file
     bpe = BPE(500)
     table = bpe.pretokenization(result)
-    bpe.train(table)
-    input_str = "Also notice that Sennrich et al.’s formulation above uses explicit end-of-word markers (</w>) to handle word boundaries. Modern byte-level BPE (GPT-2 and later) takes a different approach: instead of end-of-word markers, it uses a pretokenization regex (we’ll get into more detail in a bit) that splits text into chunks before applying BPE. Spaces are typically attached to the beginning of words ( the rather than the </w>), and the algorithm operates on raw UTF-8 bytes rather than characters. This eliminates the need for special markers while still respecting word boundaries."
+
+    # time o_train (seeding is a prerequisite of o_train, so measure it too)
+    seed_start = time.perf_counter()
+    bpe.seed_pair_index(table)
+    bpe.seed_frequency_table(table, bpe.byte_pair_index)
+    seed_elapsed = time.perf_counter() - seed_start
+
+    o_train_start = time.perf_counter()
+    bpe.o_train(table)
+    o_train_elapsed = time.perf_counter() - o_train_start
+
+    print(f"seeding (pair index + frequency table): {seed_elapsed:.3f}s")
+    print(f"optimized train: {o_train_elapsed:.3f}s")
+    print(f"total (seeding + o_train): {seed_elapsed + o_train_elapsed:.3f}s")
+    input_str ="Also notice that Sennrich et al.’s formulation above uses explicit end-of-word markers (</w>) to handle word boundaries. Modern byte-level BPE (GPT-2 and later) takes a different approach: instead of end-of-word markers, it uses a pretokenization regex (we’ll get into more detail in a bit) that splits text into chunks before applying BPE. Spaces are typically attached to the beginning of words ( the rather than the </w>), and the algorithm operates on raw UTF-8 bytes rather than characters. This eliminates the need for special markers while still respecting word boundaries."
     original_ids = list(bytearray(input_str, "UTF-8"))
 
     ## pretokenize the input string
