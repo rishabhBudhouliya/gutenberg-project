@@ -1,10 +1,7 @@
 import time
 from collections import defaultdict
 
-import ebooklib
 import regex as re
-from bs4 import BeautifulSoup
-from ebooklib import epub
 
 # BPE has two phases: 1) Training 2) Encoding/Decoding
 # Training loop:
@@ -31,7 +28,7 @@ class BPE:
         self.vocab = {idx: bytes([idx]) for idx in range(256)}
         self.encode_table = {bytes([idx]): idx for idx in range(256)}
         self.byte_pair_index = defaultdict(list)
-        self.pairwise_frequency_table = {}
+        self.pairwise_frequency_table = defaultdict(int)
 
     def o_train(self, input_table: dict):
         for i in range(self.iterations):
@@ -41,7 +38,7 @@ class BPE:
             if not return_table:
                 print("training stopped")
                 break
-            input_table = return_table.copy()
+            input_table = return_table
         return input_table
 
     # train need to train on a dict now
@@ -168,7 +165,7 @@ class BPE:
                     idx += 1
             new_values.append(new_value)
 
-        surviving_pairs = set()
+        # we reduce the associations of words by removing the old ones (the ones like the after a merge of th:256 becomes 256e)
         for word in old_values:
             # this is the word: value
             for idx in range(len(word) - 1):
@@ -178,14 +175,13 @@ class BPE:
                     # print(f"word that can be remove: {word}")
                     list_words.remove(word)
                 self.byte_pair_index[byte_pair] = list_words
-                surviving_pairs.add(byte_pair)
 
+        # # we introduce the new associations of words by simply adding them to the byte pair inverted index
         for new_word in new_values:
             for idx in range(len(new_word) - 1):
                 byte_pair = (new_word[idx], new_word[idx + 1])
                 if new_word not in self.byte_pair_index[byte_pair]:
                     self.byte_pair_index[byte_pair].append(new_word)
-                surviving_pairs.add(byte_pair)
 
         # updated input token dictionary
         for new_word in new_values:
@@ -209,14 +205,21 @@ class BPE:
         # optimize single step training step:
         # frequency[(l,o)] = Σ over words w containing (l,o) of  (times (l,o) occurs in w) × token_table[w]
         # deletion of frequencies
-        for affected_byte_pair in surviving_pairs:
-            # find words touched by this pair:
-            frequency = 0
-            for word in self.byte_pair_index[affected_byte_pair]:
-                frequency += (
-                    count_pairs_in_word(affected_byte_pair, word) * input_tokens[word]
+
+        # how do I get only affected words associated with a byte pair?
+        # freq[p] = (pairs of p in new word - pairs of p in old w) x count frequency of that word
+
+        # what words have changed? the new values word are the words that have changed
+        for old_word, new_word in zip(old_values, new_values):
+            count = input_tokens[new_word]
+            for idx in range(len(old_word) - 1):
+                self.pairwise_frequency_table[(old_word[idx], old_word[idx + 1])] -= (
+                    count
                 )
-            self.pairwise_frequency_table[affected_byte_pair] = frequency
+            for idx in range(len(new_word) - 1):
+                self.pairwise_frequency_table[(new_word[idx], new_word[idx + 1])] += (
+                    count
+                )
 
         return input_tokens
 
@@ -338,19 +341,23 @@ class BPE:
         return self.vocab
 
 
-def read(input_path: str) -> list[str]:
-    book = epub.read_epub(input_path)
+# def read(input_path: str) -> list[str]:
+#     book = epub.read_epub(input_path)
 
-    # href = "8647304830250799261_28054-h-86.htm.xhtml"  # strip the #anchor
-    # item = book.get_item_with_href(href)
-    # text = BeautifulSoup(item.get_content(), "html.parser").get_text()
-    # text = text.strip()
-    documents = list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT))
-    result = []
-    for doc in documents:
-        text = BeautifulSoup(doc.get_content(), "html.parser").get_text()
-        result.append(text.strip())
-    return result
+#     # href = "8647304830250799261_28054-h-86.htm.xhtml"  # strip the #anchor
+#     # item = book.get_item_with_href(href)
+#     # text = BeautifulSoup(item.get_content(), "html.parser").get_text()
+#     # text = text.strip()
+#     documents = list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT))
+#     result = []
+#     for doc in documents:
+#         text = BeautifulSoup(doc.get_content(), "html.parser").get_text()
+#         result.append(text.strip())
+#     return result
+
+"""
+This function iterates through the bytes pairs of a given word -> O(len(word))
+"""
 
 
 def count_pairs_in_word(byte_pair, word) -> int:
@@ -362,16 +369,14 @@ def count_pairs_in_word(byte_pair, word) -> int:
 
 
 def main():
-    result = read("brothers-karamazov.epub")
-    # sample = [
-    #     "low low low low low",
-    #     "lower lower",
-    #     "widest widest widest",
-    #     "newest newest newest newest newest newest",
-    # ]
-    # read a file
+    # result = read("brothers-karamazov.epub")
+    data = []
+    with open("data/book.txt", encoding="utf-8") as f:
+        for line in f:
+            data.append(line)
+
     bpe = BPE(500)
-    table = bpe.pretokenization(result)
+    table = bpe.pretokenization(data)
 
     # time o_train (seeding is a prerequisite of o_train, so measure it too)
     seed_start = time.perf_counter()
@@ -386,7 +391,7 @@ def main():
     print(f"seeding (pair index + frequency table): {seed_elapsed:.3f}s")
     print(f"optimized train: {o_train_elapsed:.3f}s")
     print(f"total (seeding + o_train): {seed_elapsed + o_train_elapsed:.3f}s")
-    input_str ="Also notice that Sennrich et al.’s formulation above uses explicit end-of-word markers (</w>) to handle word boundaries. Modern byte-level BPE (GPT-2 and later) takes a different approach: instead of end-of-word markers, it uses a pretokenization regex (we’ll get into more detail in a bit) that splits text into chunks before applying BPE. Spaces are typically attached to the beginning of words ( the rather than the </w>), and the algorithm operates on raw UTF-8 bytes rather than characters. This eliminates the need for special markers while still respecting word boundaries."
+    input_str = "Also notice that Sennrich et al.’s formulation above uses explicit end-of-word markers (</w>) to handle word boundaries. Modern byte-level BPE (GPT-2 and later) takes a different approach: instead of end-of-word markers, it uses a pretokenization regex (we’ll get into more detail in a bit) that splits text into chunks before applying BPE. Spaces are typically attached to the beginning of words ( the rather than the </w>), and the algorithm operates on raw UTF-8 bytes rather than characters. This eliminates the need for special markers while still respecting word boundaries."
     original_ids = list(bytearray(input_str, "UTF-8"))
 
     ## pretokenize the input string
