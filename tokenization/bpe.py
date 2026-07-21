@@ -95,23 +95,16 @@ class BPE:
 
         return ids
 
-    # need to be run alongside pretokenization
-    def seed_pair_index(self, input_tokens: dict):
-        # shape: (t, o) -> {(to, together, towards)}
-        # what about (a, a) -> {(rishaab)}
+    def seed(self, input_tokens: dict):
         for word in input_tokens:
             pairs = list(word)
             for idx in range(len(pairs) - 1):
-                if word not in self.byte_pair_index[(pairs[idx], pairs[idx + 1])]:
-                    self.byte_pair_index[(pairs[idx], pairs[idx + 1])].append(word)
-
-    # need to be run alongside pretokenization
-    def seed_frequency_table(self, input_tokens: dict, pair_index: dict):
-        for p in pair_index.keys():
-            frequency = 0
-            for word in pair_index[p]:
-                frequency += count_pairs_in_word(p, word) * input_tokens[word]
-            self.pairwise_frequency_table[p] = frequency
+                byte_pair = (pairs[idx], pairs[idx + 1])
+                if word not in self.byte_pair_index[byte_pair]:
+                    self.byte_pair_index[byte_pair].append(word)
+                    self.pairwise_frequency_table[byte_pair] += (
+                        count_pairs_in_word(byte_pair, word) * input_tokens[word]
+                    )
 
     # optimize single step training step:
     # frequency[(l,o)] = Σ over words w containing (l,o) of  (times (l,o) occurs in w) × token_table[w]
@@ -380,8 +373,7 @@ def main():
 
     # time o_train (seeding is a prerequisite of o_train, so measure it too)
     seed_start = time.perf_counter()
-    bpe.seed_pair_index(table)
-    bpe.seed_frequency_table(table, bpe.byte_pair_index)
+    bpe.seed(table)
     seed_elapsed = time.perf_counter() - seed_start
 
     o_train_start = time.perf_counter()
