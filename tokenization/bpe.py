@@ -3,6 +3,8 @@ from collections import defaultdict
 
 import regex as re
 
+import bpe_rs
+
 # BPE has two phases: 1) Training 2) Encoding/Decoding
 # Training loop:
 """
@@ -373,7 +375,10 @@ def main():
 
     # time o_train (seeding is a prerequisite of o_train, so measure it too)
     seed_start = time.perf_counter()
-    bpe.seed(table)
+    # bpe.seed(table)
+    bpe.byte_pair_index, bpe.pairwise_frequency_table = bpe_rs.seed(table)
+    bpe.byte_pair_index = defaultdict(list, bpe.byte_pair_index)
+    bpe.pairwise_frequency_table = defaultdict(int, bpe.pairwise_frequency_table)
     seed_elapsed = time.perf_counter() - seed_start
 
     o_train_start = time.perf_counter()
