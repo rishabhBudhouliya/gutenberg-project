@@ -192,19 +192,9 @@ class BPE:
             input_tokens[new_word] = value
 
         # update the frequency table now
-        """
-        Piece 2 — collect the affected pairs. You need one set(). Look at your removal loop (lines 171–181): it already visits every pair of every old word. Look at your addition loop (183–186): it already visits every pair of every new word. Those two loops are already enumerating exactly the pairs you need — as they visit each byte_pair, also toss it into the set. No new iteration logic, no new indices. Two add calls into loops that already exist.
-
-        Piece 3 — resurrect your recompute loop with the set as its driver. Take the loop you deleted. Where it said "for each old word, for each position, get the byte pair" — replace all of that with "for each byte pair in my affected set." The body — bucket lookup, the sum, the assignment — stays what you already wrote. Put it after the input_tokens update, where your version already had it, because the buckets and counts it reads must be post-merge. That ordering was also already correct in your version.
-        """
-        # optimize single step training step:
         # frequency[(l,o)] = Σ over words w containing (l,o) of  (times (l,o) occurs in w) × token_table[w]
-        # deletion of frequencies
-
         # how do I get only affected words associated with a byte pair?
         # freq[p] = (pairs of p in new word - pairs of p in old w) x count frequency of that word
-
-        # what words have changed? the new values word are the words that have changed
         for old_word, new_word in zip(old_values, new_values):
             count = input_tokens[new_word]
             for idx in range(len(old_word) - 1):
